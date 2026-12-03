@@ -1,26 +1,36 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { getSession, loginEmail, signIn, signOut, watchAuth, type Block, type Filter, type Session } from './data'
+import { checkSession, formatSize, getSession, PinError, signInWithPin, signOut, watchAuth, type Block, type Session } from './data'
 import { usePad } from './usePad'
-import { ApiKeys } from './Panels'
+import { ApiKeys, Devices, PinSettings } from './Panels'
 import { Feed } from './Feed'
 import { Background } from './Background'
 
+// The app shell is sized to the visual viewport, so the on-screen keyboard
+// shrinks the shell instead of covering the composer.
 function useViewport() {
   useEffect(() => {
     const root = document.documentElement
     const viewport = window.visualViewport
+    let frame = 0
     const update = () => {
-      const top = viewport?.offsetTop || 0
-      const overlap = viewport ? Math.max(0, window.innerHeight - viewport.height - top) : 0
-      root.style.setProperty('--keyboard-offset', `${overlap}px`)
-      root.style.setProperty('--viewport-top', `${top}px`)
-      root.style.setProperty('--bottom-safe', overlap > 100 ? '0px' : 'env(safe-area-inset-bottom, 0px)')
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        const height = viewport?.height ?? window.innerHeight
+        const top = viewport?.offsetTop ?? 0
+        const keyboard = window.innerHeight - height > 120
+        root.style.setProperty('--vvh', `${height}px`)
+        root.style.setProperty('--vvt', `${top}px`)
+        root.classList.toggle('keyboard-open', keyboard)
+        // iOS sometimes scrolls the page behind the fixed shell when focusing; undo it.
+        if (window.scrollY && !keyboard) window.scrollTo(0, 0)
+      })
     }
     update()
     viewport?.addEventListener('resize', update)
     viewport?.addEventListener('scroll', update)
     window.addEventListener('resize', update)
     return () => {
+      cancelAnimationFrame(frame)
       viewport?.removeEventListener('resize', update)
       viewport?.removeEventListener('scroll', update)
       window.removeEventListener('resize', update)
@@ -28,29 +38,74 @@ function useViewport() {
   }, [])
 }
 
+const PIN_LENGTH = 4
 function Login() {
-  const [password, setPassword] = useState('')
+  const [pin, setPin] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  return <main className="login"><form onSubmit={async event => {
-    event.preventDefault()
+  const [lockedUntil, setLockedUntil] = useState(0)
+  const [now, setNow] = useState(Date.now())
+  const [shake, setShake] = useState(0)
+  const locked = lockedUntil > now
+  useEffect(() => {
+    if (!lockedUntil) return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [lockedUntil])
+  const submit = useCallback(async (value: string) => {
     setBusy(true); setError('')
-    try { await signIn(password) }
-    catch { setError('Unable to sign in. Check your password and try again.') }
-    setBusy(false)
-  }}>
-    <h1>pad</h1>
-    <input className="username" type="text" name="username" autoComplete="username" value={loginEmail} readOnly tabIndex={-1} aria-hidden="true" />
-    <label className="sr-only" htmlFor="password">Password</label>
-    <input id="password" name="password" type="password" autoComplete="current-password" placeholder="Password" value={password} onChange={event => setPassword(event.target.value)} required autoFocus />
-    <button disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
-    {error && <p className="error" role="alert">{error}</p>}
-  </form></main>
+    try { await signInWithPin(value) }
+    catch (caught) {
+      setPin(''); setShake(count => count + 1)
+      setError(caught instanceof PinError ? caught.message : 'Unable to sign in. Try again.')
+      if (caught instanceof PinError && caught.retryAfter) { setLockedUntil(Date.now() + caught.retryAfter * 1000); setNow(Date.now()) }
+      setBusy(false)
+    }
+  }, [])
+  const pinRef = useRef('')
+  pinRef.current = pin
+  const press = useCallback((key: string) => {
+    if (busy || locked) return
+    const value = pinRef.current
+    if (key === 'back') { pinRef.current = value.slice(0, -1); setPin(pinRef.current); return }
+    if (value.length >= PIN_LENGTH) return
+    setError('')
+    pinRef.current = value + key
+    setPin(pinRef.current)
+    if (pinRef.current.length === PIN_LENGTH) void submit(pinRef.current)
+  }, [busy, locked, submit])
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      if (/^[0-9]$/.test(event.key)) { event.preventDefault(); press(event.key) }
+      else if (event.key === 'Backspace') { event.preventDefault(); press('back') }
+    }
+    window.addEventListener('keydown', keydown)
+    return () => window.removeEventListener('keydown', keydown)
+  }, [press])
+  const wait = Math.ceil((lockedUntil - now) / 1000)
+  return <main className="login">
+    <div className="pin-pad">
+      <h1>pad</h1>
+      <div key={shake} className={`pin-dots${shake ? ' shake' : ''}`} role="status" aria-label={`${pin.length} of ${PIN_LENGTH} digits entered`}>
+        {Array.from({ length: PIN_LENGTH }, (_, index) => <span key={index} className={index < pin.length ? 'filled' : ''} />)}
+      </div>
+      <p className={`pin-message${error ? ' error' : ' muted'}`} role="alert">
+        {busy ? 'Signing in…' : locked ? `Locked · try again in ${wait >= 60 ? `${Math.ceil(wait / 60)} min` : `${wait}s`}` : error || 'Enter PIN'}
+      </p>
+      <div className="keypad">
+        {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(key => <button key={key} disabled={busy || locked} onClick={() => press(key)}>{key}</button>)}
+        <span />
+        <button disabled={busy || locked} onClick={() => press('0')}>0</button>
+        <button disabled={busy || locked || !pin} onClick={() => press('back')} aria-label="Delete digit">⌫</button>
+      </div>
+    </div>
+  </main>
 }
 
 function Composer({ pad, blocked }: { pad: ReturnType<typeof usePad>; blocked: boolean }) {
-  const wrapper = useRef<HTMLDivElement>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
+  const picker = useRef<HTMLInputElement>(null)
   const resize = useCallback(() => {
     const element = textarea.current
     if (!element) return
@@ -60,35 +115,66 @@ function Composer({ pad, blocked }: { pad: ReturnType<typeof usePad>; blocked: b
   }, [])
   useLayoutEffect(() => { resize() }, [pad.text, resize])
   useLayoutEffect(() => {
-    const element = wrapper.current
-    if (!element) return
-    const observer = new ResizeObserver(() => document.documentElement.style.setProperty('--composer-height', `${element.getBoundingClientRect().height}px`))
-    observer.observe(element)
     window.addEventListener('resize', resize)
     window.visualViewport?.addEventListener('resize', resize)
-    return () => { observer.disconnect(); window.removeEventListener('resize', resize); window.visualViewport?.removeEventListener('resize', resize) }
+    return () => { window.removeEventListener('resize', resize); window.visualViewport?.removeEventListener('resize', resize) }
   }, [resize])
   useEffect(() => { if (pad.editing) textarea.current?.focus({ preventScroll: true }) }, [pad.editing])
-  return <footer className="composer" ref={wrapper}>
-    <textarea ref={textarea} aria-label={pad.editing ? 'Edit message' : 'Message'} rows={1} placeholder="Write something…" value={pad.text} disabled={pad.sending || blocked} spellCheck={false} onChange={event => pad.change(event.target.value)} onKeyDown={event => {
-      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing && !blocked) { event.preventDefault(); void pad.send() }
-    }} />
-    <div className="composer-meta"><span role="status" aria-live="polite">{pad.sending ? 'Sending…' : pad.failed ? <>Failed · <button disabled={blocked} onClick={() => void pad.send()}>Retry</button></> : pad.editing ? <>Editing message · <button disabled={blocked} onClick={pad.cancel}>Cancel</button></> : ''}{pad.editing && pad.failed && <> · <button disabled={blocked} onClick={pad.cancel}>Cancel</button></>}</span><div><span className="send-hint">⌘/Ctrl + Enter</span><button className="send" disabled={blocked || pad.sending || !pad.text.trim()} onClick={() => void pad.send()}>Send</button></div></div>
+  const status = pad.progress ? `Uploading ${pad.progress.done + 1 > pad.progress.total ? pad.progress.total : pad.progress.done + 1} of ${pad.progress.total}…`
+    : pad.sending ? 'Sending…' : ''
+  return <footer className="composer">
+    {!!pad.files.length && <div className="pending-files" aria-label="Attachments to send">
+      {pad.files.map(item => <div className="pending-file" key={item.id}>
+        {item.preview ? <img src={item.preview} alt="" /> : <span className="file-badge">{item.file.name.split('.').pop()?.slice(0, 4).toUpperCase() || 'FILE'}</span>}
+        <span className="pending-name">{item.file.name}<br /><span className="muted">{formatSize(item.file.size)}</span></span>
+        <button disabled={pad.sending} aria-label={`Remove ${item.file.name}`} onClick={() => pad.removeFile(item.id)}>×</button>
+      </div>)}
+    </div>}
+    <textarea ref={textarea} aria-label={pad.editing ? 'Edit message' : 'Message'} rows={1} placeholder={pad.files.length ? 'Add a note…' : 'Write something…'} value={pad.text}
+      disabled={pad.sending || blocked} spellCheck={false} enterKeyHint="enter"
+      onChange={event => pad.change(event.target.value)}
+      onPaste={event => {
+        const files = Array.from(event.clipboardData.files)
+        if (files.length && !pad.editing) { event.preventDefault(); void pad.addFiles(files) }
+      }}
+      onKeyDown={event => {
+        if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing && !blocked) { event.preventDefault(); void pad.send() }
+      }} />
+    <div className="composer-meta">
+      <div>
+        {!pad.editing && <>
+          <input ref={picker} type="file" multiple hidden tabIndex={-1} onChange={event => { if (event.target.files) void pad.addFiles(event.target.files); event.target.value = '' }} />
+          <button className="attach" disabled={blocked || pad.sending} onClick={() => picker.current?.click()} aria-label="Attach files">+ File</button>
+        </>}
+        <span role="status" aria-live="polite">
+          {status || (pad.failed ? <>Failed · <button disabled={blocked} onClick={() => void pad.send()}>Retry</button></> : pad.editing ? 'Editing message' : pad.notice)}
+          {pad.editing && !pad.sending && <> · <button disabled={blocked} onClick={pad.cancel}>Cancel</button></>}
+        </span>
+      </div>
+      <div><span className="send-hint">⌘/Ctrl + Enter</span><button className="send" disabled={blocked || pad.sending || !pad.canSend} onClick={() => void pad.send()}>Send</button></div>
+    </div>
   </footer>
 }
 
+type PanelName = 'keys' | 'devices' | 'pin' | null
 function Scratchpad({ session }: { session: Session }) {
   const pad = usePad(session.user.id)
-  const [query, setQuery] = useState('')
-  const [filter, setFilter] = useState<Filter>('all')
-  const [filtersOpen, setFiltersOpen] = useState(false)
-  const [keysOpen, setKeysOpen] = useState(false)
+  const [panel, setPanel] = useState<PanelName>(null)
   const [menu, setMenu] = useState(false)
   const [busy, setBusy] = useState(false)
   const [authError, setAuthError] = useState('')
   const [editTarget, setEditTarget] = useState<Block | null>(null)
-  const top = useRef<HTMLElement>(null)
+  const [dragging, setDragging] = useState(false)
   const dialog = useRef<HTMLDivElement>(null)
+  const dragDepth = useRef(0)
+  // A device signed out elsewhere drops back to the PIN screen as soon as it is used.
+  useEffect(() => {
+    const check = () => { if (document.visibilityState === 'visible') void checkSession() }
+    check()
+    window.addEventListener('focus', check)
+    document.addEventListener('visibilitychange', check)
+    return () => { window.removeEventListener('focus', check); document.removeEventListener('visibilitychange', check) }
+  }, [])
   useEffect(() => {
     if (!editTarget) return
     const previous = document.activeElement as HTMLElement | null
@@ -106,40 +192,40 @@ function Scratchpad({ session }: { session: Session }) {
     document.addEventListener('keydown', keydown)
     return () => { document.removeEventListener('keydown', keydown); previous?.focus({ preventScroll: true }) }
   }, [editTarget, pad.sending])
-  const closeKeys = useCallback(() => setKeysOpen(false), [])
-  useLayoutEffect(() => {
-    const element = top.current
-    if (!element) return
-    const observer = new ResizeObserver(() => document.documentElement.style.setProperty('--top-height', `${element.getBoundingClientRect().height}px`))
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
-  const edit = (block: Block) => { if (pad.text.trim()) setEditTarget(block); else pad.edit(block) }
-  const logout = async (global: boolean) => {
-    setMenu(false)
-    if (global && !window.confirm('Sign out on all devices?')) return
-    setBusy(true); setAuthError('')
-    try { await signOut(global) } catch { setAuthError('Unable to sign out. Try again.') }
+  const closePanel = useCallback(() => setPanel(null), [])
+  const edit = (block: Block) => { if (pad.text.trim() || pad.files.length) setEditTarget(block); else pad.edit(block) }
+  const logout = async () => {
+    setMenu(false); setBusy(true); setAuthError('')
+    try { await signOut('local') } catch { setAuthError('Unable to sign out. Try again.') }
     setBusy(false)
   }
-  const options = (['all', 'text', 'links'] as const).map(value => <button key={value} aria-pressed={filter === value} onClick={() => { setFilter(value); setFiltersOpen(false) }}>{value[0].toUpperCase() + value.slice(1)}</button>)
-  return <><Background /><main className="app-shell">
-    <header className="top-bar" ref={top}>
-      <div className="search-field"><label className="sr-only" htmlFor="search">Search messages</label><input id="search" type="search" placeholder="Search pad" value={query} onChange={event => setQuery(event.target.value)} autoComplete="off" /></div>
-      <div className="filter-section"><div className="filters" aria-label="Filter messages">{options}</div><button className="filter-toggle" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>{filter[0].toUpperCase() + filter.slice(1)}</button>{filtersOpen && <><button className="menu-dismiss" aria-label="Close filters" onClick={() => setFiltersOpen(false)} /><div className="filter-popover">{options}</div></>}</div>
-      <div className="menu-wrap"><button aria-expanded={menu} aria-controls="pad-menu" aria-label="Open menu" onClick={() => setMenu(!menu)}>•••</button>
-        {menu && <><button className="menu-dismiss" aria-label="Close menu" onClick={() => setMenu(false)} tabIndex={-1} /><div className="menu" id="pad-menu" onKeyDown={event => { if (event.key === 'Escape') setMenu(false) }}>
-          <button onClick={() => { setMenu(false); setKeysOpen(true) }}>API key</button>
-          <button disabled={busy || pad.sending} onClick={() => void logout(false)}>Sign out</button>
-          <button disabled={busy || pad.sending} onClick={() => void logout(true)}>Sign out everywhere</button>
-        </div></>}
-      </div>
-    </header>
+  const open = (name: PanelName) => { setMenu(false); setPanel(name) }
+  const hasFiles = (event: React.DragEvent) => Array.from(event.dataTransfer.types).includes('Files')
+  return <><Background /><main className="app-shell"
+    onDragEnter={event => { if (!hasFiles(event) || pad.editing) return; dragDepth.current++; setDragging(true) }}
+    onDragOver={event => { if (hasFiles(event) && !pad.editing) event.preventDefault() }}
+    onDragLeave={() => { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false) }}
+    onDrop={event => {
+      if (!hasFiles(event)) return
+      event.preventDefault(); dragDepth.current = 0; setDragging(false)
+      if (!pad.editing) void pad.addFiles(event.dataTransfer.files)
+    }}>
+    <div className="menu-wrap"><button className="menu-button" aria-expanded={menu} aria-controls="pad-menu" aria-label="Open menu" onClick={() => setMenu(!menu)}>•••</button>
+      {menu && <><button className="menu-dismiss" aria-label="Close menu" onClick={() => setMenu(false)} tabIndex={-1} /><div className="menu" id="pad-menu" onKeyDown={event => { if (event.key === 'Escape') setMenu(false) }}>
+        <button onClick={() => open('devices')}>Devices</button>
+        <button onClick={() => open('pin')}>PIN</button>
+        <button onClick={() => open('keys')}>API key</button>
+        <button disabled={busy || pad.sending} onClick={() => void logout()}>Sign out</button>
+      </div></>}
+    </div>
     {authError && <div className="auth-error error" role="alert">{authError}</div>}
-    <Feed userId={session.user.id} query={query} filter={filter} sent={pad.sent} editingId={pad.editing?.id} edit={edit} disabled={busy || pad.sending || !!editTarget} />
-    <Composer pad={pad} blocked={busy || keysOpen || !!editTarget} />
-    {editTarget && <div className="dialog-backdrop"><div ref={dialog} className="draft-dialog" role="dialog" aria-modal="true" aria-label="Draft already in composer"><p>You have text in the composer.</p><button disabled={pad.sending} onClick={async () => { if (await pad.send()) { pad.edit(editTarget); setEditTarget(null) } }}>Send draft first</button><button disabled={pad.sending} onClick={() => { pad.edit(editTarget); setEditTarget(null) }}>Discard draft</button><button disabled={pad.sending} onClick={() => setEditTarget(null)}>Cancel</button>{pad.failed && <p className="error" role="alert">Failed · Try sending again.</p>}</div></div>}
-    {keysOpen && <ApiKeys close={closeKeys} />}
+    <Feed userId={session.user.id} sent={pad.sent} editingId={pad.editing?.id} edit={edit} disabled={busy || pad.sending || !!editTarget} />
+    <Composer pad={pad} blocked={busy || !!panel || !!editTarget} />
+    {dragging && <div className="drop-overlay" aria-hidden="true"><span>Drop files to attach</span></div>}
+    {editTarget && <div className="dialog-backdrop"><div ref={dialog} className="draft-dialog" role="dialog" aria-modal="true" aria-label="Draft already in composer"><p>You have an unsent draft in the composer.</p><button disabled={pad.sending} onClick={async () => { if (await pad.send()) { pad.edit(editTarget); setEditTarget(null) } }}>Send draft first</button><button disabled={pad.sending} onClick={() => { pad.edit(editTarget); setEditTarget(null) }}>Discard draft text</button><button disabled={pad.sending} onClick={() => setEditTarget(null)}>Cancel</button>{pad.failed && <p className="error" role="alert">Failed · Try sending again.</p>}</div></div>}
+    {panel === 'keys' && <ApiKeys close={closePanel} />}
+    {panel === 'devices' && <Devices close={closePanel} />}
+    {panel === 'pin' && <PinSettings close={closePanel} />}
   </main></>
 }
 

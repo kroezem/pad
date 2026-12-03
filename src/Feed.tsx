@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { deleteNote, feedNotes, searchNotes, watchNotes, type Block, type Filter } from './data'
+import { deleteNote, feedNotes, noteAttachments, watchNotes, type Block, type Note } from './data'
 import { CopyButton } from './Panels'
+import { Attachments } from './Attachments'
 
 const ordered = (items: Block[]) => {
   const unique = new Map<string, Block>()
@@ -29,6 +30,7 @@ function TextBlock({ block, edit, remove, disabled, editing }: { block: Block; e
   const lines = block.content.split('\n')
   const code = block.content.includes('\t') || lines.filter(line => /^ {2,}\S/.test(line)).length >= 2 || (block.content.match(/[{};]/g)?.length || 0) >= 6
   const url = /^https?:\/\/\S+$/i.test(block.content.trim()) ? block.content.trim() : null
+  const hasText = !!block.content.trim()
   useLayoutEffect(() => {
     const element = text.current
     if (!element) return
@@ -40,9 +42,10 @@ function TextBlock({ block, edit, remove, disabled, editing }: { block: Block; e
   }, [block.content, code])
   return <article ref={card} className={`block${actions ? ' actions-open' : ''}${editing ? ' editing' : ''}`} data-note-id={block.id}>
     <div className="block-head"><time dateTime={block.sent_at}>{new Date(block.sent_at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}</time>
-      <div className="block-actions"><span className="secondary-actions"><button disabled={disabled} onClick={() => edit(block)}>Edit</button><button disabled={disabled} onClick={() => remove(block.id)}>Delete</button></span><CopyButton text={block.content} className="block-copy" /></div>
+      <div className="block-actions"><span className="secondary-actions"><button disabled={disabled} onClick={() => edit(block)}>Edit</button><button disabled={disabled} onClick={() => remove(block.id)}>Delete</button></span>{hasText && <CopyButton text={block.content} className="block-copy" />}</div>
     </div>
-    <div ref={text} className={`block-body${long && !expanded ? ' is-collapsed' : ''}`} onClick={() => { if (window.matchMedia('(hover: none)').matches) setActions(!actions) }}>
+    {!!block.attachments?.length && <Attachments items={block.attachments} />}
+    <div ref={text} hidden={!hasText} className={`block-body${long && !expanded ? ' is-collapsed' : ''}`} onClick={() => { if (window.matchMedia('(hover: none)').matches) setActions(!actions) }}>
       {url ? <a href={url} target="_blank" rel="noopener noreferrer" onClick={event => event.stopPropagation()}>{url}</a> : <pre className={code ? 'code' : ''}>{block.content}</pre>}
     </div>
     {long && <button className="show-more" onClick={() => {
@@ -57,8 +60,12 @@ function TextBlock({ block, edit, remove, disabled, editing }: { block: Block; e
 }
 
 type Position = { mode: 'reset' | 'prepend' | 'update'; height: number; top: number; bottom: boolean; anchor?: string; offset?: number }
-export function Feed({ userId, query, filter, sent, editingId, edit, disabled }: {
-  userId: string; query: string; filter: Filter; sent: Block | null; editingId?: string; edit: (block: Block) => void; disabled: boolean
+// Messages with files arrive without their attachment rows; fetch them once per note.
+const withAttachments = (note: Note | Block, previous?: Block) =>
+  ({ ...note, attachments: previous?.attachments ?? ((note as Note).kind === 'files' ? undefined : []) })
+
+export function Feed({ userId, sent, editingId, edit, disabled }: {
+  userId: string; sent: Block | null; editingId?: string; edit: (block: Block) => void; disabled: boolean
 }) {
   const [items, setItems] = useState<Block[]>([])
   const [loading, setLoading] = useState(true)
@@ -76,7 +83,7 @@ export function Feed({ userId, query, filter, sent, editingId, edit, disabled }:
   const initialized = useRef(false)
   const refreshRef = useRef<() => void>(() => {})
   const eventVersion = useRef(0)
-  const searchMode = !!query.trim() || filter !== 'all'
+  const fetching = useRef(new Set<string>())
   const capture = useCallback((mode: Position['mode'], arrival = false) => {
     const element = scroller.current
     if (!element) return
@@ -101,6 +108,17 @@ export function Feed({ userId, query, filter, sent, editingId, edit, disabled }:
       else element.scrollTop = saved.top
     }
   }, [items])
+  // Fill in attachments for notes that arrived through Realtime or a send.
+  useEffect(() => {
+    for (const item of items) {
+      if (item.attachments || fetching.current.has(item.id)) continue
+      fetching.current.add(item.id)
+      void noteAttachments(item.id).then(attachments => {
+        capture('update')
+        setItems(previous => previous.map(entry => entry.id === item.id ? { ...entry, attachments } : entry))
+      }).catch(() => {}).finally(() => fetching.current.delete(item.id))
+    }
+  }, [items, capture])
 
   useEffect(() => {
     const request = ++generation.current
@@ -117,7 +135,7 @@ export function Feed({ userId, query, filter, sent, editingId, edit, disabled }:
         let before: string | null = null
         let hasMore = false
         do {
-          const page: Block[] = searchMode ? await searchNotes(query.trim(), filter, found.length) : await feedNotes(before)
+          const page: Block[] = await feedNotes(before)
           found = [...found, ...page]
           hasMore = page.length >= 50
           before = page[page.length - 1]?.sent_at || null
@@ -139,18 +157,17 @@ export function Feed({ userId, query, filter, sent, editingId, edit, disabled }:
       clearTimeout(refreshTimer)
       refreshTimer = setTimeout(() => { void fetchWindow(!initialized.current) }, 250)
     }
-    const timer = setTimeout(() => { void fetchWindow(true) }, searchMode ? 250 : 0)
+    void fetchWindow(true)
     const unsubscribe = watchNotes(userId, event => {
       if (!active) return
       if (event.type === 'READY') { refreshRef.current(); return }
       ++eventVersion.current
-      if (searchMode) { refreshRef.current(); return }
       if (event.type === 'DELETE') {
         capture('update')
         setItems(previous => previous.filter(item => item.id !== event.id))
       } else {
         capture('update', !itemsRef.current.some(item => item.id === event.note.id))
-        setItems(previous => ordered([...previous.filter(item => item.id !== event.note.id), { ...event.note, attachments: previous.find(item => item.id === event.note.id)?.attachments }]))
+        setItems(previous => ordered([...previous.filter(item => item.id !== event.note.id), withAttachments(event.note, previous.find(item => item.id === event.note.id))]))
       }
     })
     const refresh = () => refreshRef.current()
@@ -159,19 +176,18 @@ export function Feed({ userId, query, filter, sent, editingId, edit, disabled }:
     window.addEventListener('online', refresh)
     document.addEventListener('visibilitychange', visibility)
     return () => {
-      active = false; clearTimeout(timer); clearTimeout(refreshTimer); unsubscribe()
+      active = false; clearTimeout(refreshTimer); unsubscribe()
       window.removeEventListener('focus', refresh)
       window.removeEventListener('online', refresh)
       document.removeEventListener('visibilitychange', visibility)
     }
-  }, [userId, query, filter, searchMode, capture])
+  }, [userId, capture])
   useEffect(() => {
     if (!sent) return
     ++eventVersion.current
-    if (searchMode) { refreshRef.current(); return }
     capture('update', true)
-    setItems(previous => ordered([...previous.filter(item => item.id !== sent.id), { ...sent, attachments: previous.find(item => item.id === sent.id)?.attachments }]))
-  }, [sent, searchMode, capture])
+    setItems(previous => ordered([...previous.filter(item => item.id !== sent.id), withAttachments(sent, previous.find(item => item.id === sent.id))]))
+  }, [sent, capture])
 
   const loadOlder = async () => {
     if (loadingRef.current || !moreRef.current) return
@@ -179,7 +195,7 @@ export function Feed({ userId, query, filter, sent, editingId, edit, disabled }:
     const request = generation.current
     const eventsAtStart = eventVersion.current
     try {
-      const page = searchMode ? await searchNotes(query.trim(), filter, itemsRef.current.length) : await feedNotes(itemsRef.current[0]?.sent_at)
+      const page = await feedNotes(itemsRef.current[0]?.sent_at)
       if (request !== generation.current) return
       if (eventVersion.current !== eventsAtStart) { refreshRef.current(); return }
       capture('prepend')
@@ -195,22 +211,21 @@ export function Feed({ userId, query, filter, sent, editingId, edit, disabled }:
       await deleteNote(id)
       ++eventVersion.current
       capture('update'); setItems(previous => previous.filter(item => item.id !== id))
-      if (searchMode) refreshRef.current()
-    } catch { setError('Unable to delete block.') }
+    } catch { setError('Unable to delete message.') }
     setDeleting(false)
   }
-  return <>
-    <div className="feed" ref={scroller} aria-label={searchMode ? 'Search results' : 'Messages'} onScroll={() => {
+  return <div className="feed-wrap">
+    <div className="feed" ref={scroller} aria-label="Messages" onScroll={() => {
       const element = scroller.current
       if (!element) return
       if (element.scrollHeight - element.scrollTop - element.clientHeight < 100) setNewBlocks(false)
-      if (!searchMode && element.scrollTop < 160) void loadOlder()
+      if (element.scrollTop < 160) void loadOlder()
     }}>
       <div className="feed-column">
         {more && <button className="load-more" disabled={loading} onClick={() => void loadOlder()}>Load older</button>}
         {loading && <p className="feed-message muted" role="status">Loading…</p>}
         {error && <p className="feed-message error" role="alert">{error} <button onClick={() => refreshRef.current()}>Retry</button></p>}
-        {!loading && !items.length && !error && <p className="feed-message muted">{searchMode ? 'No matching messages.' : 'Write something below and send it.'}</p>}
+        {!loading && !items.length && !error && <p className="feed-message muted">Write something or attach a file below.</p>}
         {items.map((block, index) => <div key={block.id}>
           {(!index || dayKey(items[index - 1].sent_at) !== dayKey(block.sent_at)) && <div className="day-divider">{dayLabel(block.sent_at)}</div>}
           <TextBlock block={block} edit={edit} remove={id => void remove(id)} disabled={disabled || deleting} editing={editingId === block.id} />
@@ -218,5 +233,5 @@ export function Feed({ userId, query, filter, sent, editingId, edit, disabled }:
       </div>
     </div>
     {newBlocks && <button className="new-pill" onClick={() => { if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight; setNewBlocks(false) }}>Latest ↓</button>}
-  </>
+  </div>
 }
