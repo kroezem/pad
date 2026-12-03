@@ -1,6 +1,6 @@
 # pad
 
-A personal, single-user message feed with PIN login, file and image attachments, device management, device-local drafts, and an iOS share-sheet endpoint. **Send** (Ctrl/Cmd+Enter) posts a message; **Edit** loads its text into the composer and updates the same message when sent. Edited messages move to the bottom, keeping their ID and creation time. Built with React, Vite, and Supabase; installable as a PWA.
+A personal, single-user live bucket: messages and files last 24 hours unless pinned. PIN login, file and image attachments, device management, device-local drafts, and an iOS share-sheet endpoint. **Send** (Ctrl/Cmd+Enter) posts a message; **Edit** loads its text into the composer and updates the same message when sent. Edited messages move to the bottom, keeping their ID and creation time. Built with React, Vite, and Supabase; installable as a PWA.
 
 ## Local development
 
@@ -29,9 +29,16 @@ npm run dev
    ```sh
    supabase functions deploy append
    supabase functions deploy pin-login
+   supabase functions deploy cleanup
    ```
 
-   `supabase/config.toml` sets `verify_jwt = false` for both: `append` authenticates `x-pad-key` itself and `pin-login` checks the PIN. Supabase supplies `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` to hosted functions. The service-role-only database RPC cannot be called by browser clients.
+   `supabase/config.toml` sets `verify_jwt = false` for all three: `append` authenticates `x-pad-key`, `pin-login` checks the PIN, and `cleanup` checks a shared key. Set up that key once (it is not stored in the repo):
+
+   ```sh
+   KEY=$(openssl rand -hex 32)
+   supabase secrets set CLEANUP_KEY="$KEY"
+   supabase db query --linked "select vault.create_secret('https://YOUR_PROJECT_REF.supabase.co', 'pad_project_url'); select vault.create_secret('$KEY', 'pad_cleanup_key');"
+   ``` Supabase supplies `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` to hosted functions. The service-role-only database RPC cannot be called by browser clients.
 5. Set the PIN. From a device that is still signed in, open the menu → **PIN**. Otherwise run this in the SQL editor:
 
    ```sql
@@ -90,6 +97,10 @@ The composer is local to each device and restores its unsent text from localStor
 Edit marks the original card and loads its full text. If the composer has text, choose **Send draft first**, **Discard draft**, or **Cancel**. Canceling edit clears the composer and leaves the original untouched. Messages appear oldest to newest, with older pages loaded at the top; updates move to the bottom and deletes remove the card. Focus and returning to a visible tab refresh the feed. New arrivals scroll down only when already near the bottom; otherwise use **Latest ↓**. Cards over 12 lines collapse with Show more/less; Copy always copies the full content. Delete asks for confirmation.
 
 The composer is the only text field in the app. The shell is sized to the visual viewport, so the on-screen keyboard shrinks the feed instead of covering the composer. Attach files with **+ File**, paste, or drag and drop. Images show inline (tap to open full size); other files show as download rows. Files are stored privately and shown through signed URLs that last one hour.
+
+## Expiry and pinning
+
+Every message, with its files, is deleted 24 hours after it was sent or last edited. Pinned messages are kept until unpinned, and unpinning gives a message a fresh 24 hours. Cards show the time left, highlighted in the last hour, and the pin button sits next to Copy. The feed hides expired messages immediately. Every 10 minutes the `pad-cleanup` pg_cron job calls the `cleanup` function through pg_net. The function deletes expired files through the Storage API, so the stored bytes are freed, then deletes the messages. It also removes uploads more than a day old that never became part of a message. Messages that existed before expiry was introduced were pinned by the migration.
 
 ## PIN and devices
 

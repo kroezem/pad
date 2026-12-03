@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { deleteNote, feedNotes, noteAttachments, watchNotes, type Block, type Note } from './data'
+import { deleteNote, feedNotes, noteAttachments, setPinned, watchNotes, type Block, type Note } from './data'
 import { CopyButton } from './Panels'
 import { Attachments } from './Attachments'
 
@@ -21,7 +21,18 @@ function dayLabel(value: string) {
   if (dayKey(value) === dayKey(yesterday.toISOString())) return 'Yesterday'
   return day.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', ...(day.getFullYear() !== today.getFullYear() ? { year: 'numeric' as const } : {}) })
 }
-function TextBlock({ block, edit, remove, disabled, editing }: { block: Block; edit: (block: Block) => void; remove: (id: string) => void; disabled: boolean; editing: boolean }) {
+function timeLeft(expiresAt: string, now: number) {
+  const minutes = Math.max(0, Math.floor((Date.parse(expiresAt) - now) / 60000))
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h left`
+  return minutes ? `${minutes}m left` : '<1m left'
+}
+const PinIcon = ({ filled }: { filled: boolean }) => <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill={filled ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round">
+  <path d="M9 3h6l-1 6 4 4v2H6v-2l4-4-1-6Z" /><path d="M12 15v6" />
+</svg>
+
+function TextBlock({ block, edit, remove, pin, disabled, editing, now }: {
+  block: Block; edit: (block: Block) => void; remove: (id: string) => void; pin: (block: Block) => void; disabled: boolean; editing: boolean; now: number
+}) {
   const [expanded, setExpanded] = useState(false)
   const [actions, setActions] = useState(false)
   const [long, setLong] = useState(false)
@@ -31,6 +42,8 @@ function TextBlock({ block, edit, remove, disabled, editing }: { block: Block; e
   const code = block.content.includes('\t') || lines.filter(line => /^ {2,}\S/.test(line)).length >= 2 || (block.content.match(/[{};]/g)?.length || 0) >= 6
   const url = /^https?:\/\/\S+$/i.test(block.content.trim()) ? block.content.trim() : null
   const hasText = !!block.content.trim()
+  const expiring = !block.pinned && !!block.expires_at
+  const urgent = expiring && Date.parse(block.expires_at!) - now < 3600e3
   useLayoutEffect(() => {
     const element = text.current
     if (!element) return
@@ -40,13 +53,25 @@ function TextBlock({ block, edit, remove, disabled, editing }: { block: Block; e
     observer.observe(element)
     return () => observer.disconnect()
   }, [block.content, code])
-  return <article ref={card} className={`block${actions ? ' actions-open' : ''}${editing ? ' editing' : ''}`} data-note-id={block.id}>
-    <div className="block-head"><time dateTime={block.sent_at}>{new Date(block.sent_at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}</time>
-      <div className="block-actions"><span className="secondary-actions"><button disabled={disabled} onClick={() => edit(block)}>Edit</button><button disabled={disabled} onClick={() => remove(block.id)}>Delete</button></span>{hasText && <CopyButton text={block.content} className="block-copy" />}</div>
+  return <article ref={card} className={`block${actions ? ' actions-open' : ''}${editing ? ' editing' : ''}${block.pinned ? ' pinned' : ''}`} data-note-id={block.id}
+    onClick={event => {
+      if ((event.target as HTMLElement).closest('a, button') || !window.matchMedia('(hover: none)').matches) return
+      setActions(!actions)
+    }}>
+    <div className="block-head">
+      <div className="block-meta">
+        <time dateTime={block.sent_at}>{new Date(block.sent_at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</time>
+        {expiring && <span className={`expiry${urgent ? ' urgent' : ''}`} title={`Deleted at ${new Date(block.expires_at!).toLocaleString()}`}>{timeLeft(block.expires_at!, now)}</span>}
+      </div>
+      <div className="block-actions">
+        <span className="secondary-actions"><button disabled={disabled} onClick={() => edit(block)}>Edit</button><button disabled={disabled} onClick={() => remove(block.id)}>Delete</button></span>
+        <button className={`pin${block.pinned ? ' on' : ''}`} disabled={disabled} aria-pressed={!!block.pinned} aria-label={block.pinned ? 'Unpin (expires in 24 hours)' : 'Pin (keep forever)'} title={block.pinned ? 'Pinned · tap to let it expire in 24h' : 'Pin to keep'} onClick={() => pin(block)}><PinIcon filled={!!block.pinned} /></button>
+        {hasText && <CopyButton text={block.content} className="block-copy" />}
+      </div>
     </div>
     {!!block.attachments?.length && <Attachments items={block.attachments} />}
-    <div ref={text} hidden={!hasText} className={`block-body${long && !expanded ? ' is-collapsed' : ''}`} onClick={() => { if (window.matchMedia('(hover: none)').matches) setActions(!actions) }}>
-      {url ? <a href={url} target="_blank" rel="noopener noreferrer" onClick={event => event.stopPropagation()}>{url}</a> : <pre className={code ? 'code' : ''}>{block.content}</pre>}
+    <div ref={text} hidden={!hasText} className={`block-body${long && !expanded ? ' is-collapsed' : ''}`}>
+      {url ? <a href={url} target="_blank" rel="noopener noreferrer">{url}</a> : <pre className={code ? 'code' : ''}>{block.content}</pre>}
     </div>
     {long && <button className="show-more" onClick={() => {
       const element = card.current
@@ -84,6 +109,15 @@ export function Feed({ userId, sent, editingId, edit, disabled }: {
   const refreshRef = useRef<() => void>(() => {})
   const eventVersion = useRef(0)
   const fetching = useRef(new Set<string>())
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30000)
+    const wake = () => setNow(Date.now())
+    document.addEventListener('visibilitychange', wake)
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', wake) }
+  }, [])
+  // Expired messages disappear right away; the server deletes them within ten minutes.
+  const visible = items.filter(item => item.pinned || !item.expires_at || Date.parse(item.expires_at) > now)
   const capture = useCallback((mode: Position['mode'], arrival = false) => {
     const element = scroller.current
     if (!element) return
@@ -204,6 +238,13 @@ export function Feed({ userId, sent, editingId, edit, disabled }: {
     } catch { if (request === generation.current) setError('Unable to load older messages.') }
     finally { if (request === generation.current) { setLoading(false); loadingRef.current = false } }
   }
+  const pin = async (block: Block) => {
+    setError('')
+    try {
+      const note = await setPinned(block.id, !block.pinned)
+      setItems(previous => previous.map(item => item.id === note.id ? { ...item, pinned: note.pinned, expires_at: note.expires_at } : item))
+    } catch { setError('Unable to update pin.') }
+  }
   const remove = async (id: string) => {
     if (!window.confirm('Delete this message? This cannot be undone.')) return
     setDeleting(true); setError('')
@@ -225,10 +266,10 @@ export function Feed({ userId, sent, editingId, edit, disabled }: {
         {more && <button className="load-more" disabled={loading} onClick={() => void loadOlder()}>Load older</button>}
         {loading && <p className="feed-message muted" role="status">Loading…</p>}
         {error && <p className="feed-message error" role="alert">{error} <button onClick={() => refreshRef.current()}>Retry</button></p>}
-        {!loading && !items.length && !error && <p className="feed-message muted">Write something or attach a file below.</p>}
-        {items.map((block, index) => <div key={block.id}>
-          {(!index || dayKey(items[index - 1].sent_at) !== dayKey(block.sent_at)) && <div className="day-divider">{dayLabel(block.sent_at)}</div>}
-          <TextBlock block={block} edit={edit} remove={id => void remove(id)} disabled={disabled || deleting} editing={editingId === block.id} />
+        {!loading && !visible.length && !error && <p className="feed-message muted">Nothing here. Messages and files last 24 hours unless pinned.</p>}
+        {visible.map((block, index) => <div key={block.id}>
+          {(!index || dayKey(visible[index - 1].sent_at) !== dayKey(block.sent_at)) && <div className="day-divider">{dayLabel(block.sent_at)}</div>}
+          <TextBlock block={block} edit={edit} remove={id => void remove(id)} pin={block => void pin(block)} disabled={disabled || deleting} editing={editingId === block.id} now={now} />
         </div>)}
       </div>
     </div>

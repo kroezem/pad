@@ -5,3 +5,6 @@ verify_jwt = false
 
 [functions.pin-login]
 verify_jwt = false
+
+[functions.cleanup]
+verify_jwt = false

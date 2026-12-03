@@ -11,13 +11,18 @@ function useViewport() {
   useEffect(() => {
     const root = document.documentElement
     const viewport = window.visualViewport
+    const coarse = window.matchMedia('(pointer: coarse)')
     let frame = 0
     const update = () => {
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(() => {
         const height = viewport?.height ?? window.innerHeight
         const top = viewport?.offsetTop ?? 0
-        const keyboard = window.innerHeight - height > 120
+        // iOS does not always shrink innerHeight vs. the visual viewport, so on touch
+        // devices a focused text field is the reliable sign that the keyboard is up.
+        const active = document.activeElement as HTMLElement | null
+        const typing = !!active && (active.tagName === 'TEXTAREA' || (active.tagName === 'INPUT' && !['button', 'checkbox', 'radio', 'file', 'submit'].includes((active as HTMLInputElement).type)) || active.isContentEditable)
+        const keyboard = (typing && coarse.matches) || window.innerHeight - height > 120
         root.style.setProperty('--vvh', `${height}px`)
         root.style.setProperty('--vvt', `${top}px`)
         root.classList.toggle('keyboard-open', keyboard)
@@ -29,8 +34,12 @@ function useViewport() {
     viewport?.addEventListener('resize', update)
     viewport?.addEventListener('scroll', update)
     window.addEventListener('resize', update)
+    document.addEventListener('focusin', update)
+    document.addEventListener('focusout', update)
     return () => {
       cancelAnimationFrame(frame)
+      document.removeEventListener('focusin', update)
+      document.removeEventListener('focusout', update)
       viewport?.removeEventListener('resize', update)
       viewport?.removeEventListener('scroll', update)
       window.removeEventListener('resize', update)

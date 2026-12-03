@@ -18,7 +18,7 @@ export type Attachment = {
   id: string; storage_path: string; filename: string; mime_type: string; size_bytes: number
   width?: number | null; height?: number | null
 }
-export type Block = { id: string; content: string; created_at: string; sent_at: string; attachments?: Attachment[] }
+export type Block = { id: string; content: string; created_at: string; sent_at: string; pinned?: boolean; expires_at?: string; attachments?: Attachment[] }
 export type Note = Block & { user_id: string; updated_at: string; kind?: string }
 export type ApiKey = { id: string; label: string; created_at: string; last_used_at: string | null; revoked_at: string | null }
 export type DeviceSession = { id: string; created_at: string; last_active_at: string | null; user_agent: string | null; ip: string | null; is_current: boolean }
@@ -100,6 +100,7 @@ export async function deleteNote(id: string) {
 }
 export const feedNotes = (before: string | null = null, limit = 50) =>
   rpc<Block[]>('feed_notes', { p_before: before, p_limit: limit })
+export const setPinned = (id: string, pinned: boolean) => noteRpc('set_pinned', { p_id: id, p_pinned: pinned })
 export const noteAttachments = (id: string) => rpc<Attachment[]>('note_attachments', { p_id: id })
 
 // ---------------------------------------------------------------------------
